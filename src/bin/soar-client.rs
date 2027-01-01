@@ -14,7 +14,7 @@ use soar::client::{Client, ClientConfig, TcpMode};
 use tokio::net::TcpListener;
 
 const USAGE: &str = "usage: soar-client -zone ZONE -pubkey BASE64 -resolver ADDR [-resolver ADDR ...] \
--listen ADDR -forward HOST:PORT [-discover] [-country CC] [-tcp auto|on|only|off]";
+-listen ADDR -forward HOST:PORT [-discover] [-no-global] [-country CC] [-tcp auto|on|only|off]";
 
 fn fatal(msg: impl std::fmt::Display) -> ! {
     eprintln!("soar-client: {msg}");
@@ -27,6 +27,7 @@ async fn main() {
         (String::new(), String::new(), String::new(), String::new());
     let (mut resolvers, mut discover, mut country, mut tcp) =
         (Vec::new(), false, String::new(), TcpMode::Auto);
+    let mut no_global = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -54,6 +55,7 @@ async fn main() {
                 resolvers.extend(value().split(',').map(|s| s.trim().to_owned()))
             }
             "discover" => discover = true,
+            "no-global" => no_global = true,
             "country" => country = value(),
             "tcp" => {
                 tcp = match value().as_str() {
@@ -87,6 +89,7 @@ async fn main() {
     cfg.tcp = tcp;
     cfg.discovery.enabled = discover;
     cfg.discovery.country = country;
+    cfg.discovery.no_global = no_global;
     let client = Arc::new(Client::new(cfg).await.unwrap_or_else(|e| fatal(e)));
     let ln = TcpListener::bind(&listen)
         .await

@@ -61,6 +61,8 @@ pub struct Discovery {
     pub cache: Option<Arc<dyn ResolverCache>>,
     /// Skip the device's and the bundled lists (tests).
     pub no_bundled: bool,
+    /// Leave the bundled global public resolvers out; only the country list is tried.
+    pub no_global: bool,
 }
 
 impl Default for Discovery {
@@ -75,6 +77,7 @@ impl Default for Discovery {
             pace: Duration::from_millis(20),
             cache: None,
             no_bundled: false,
+            no_global: false,
         }
     }
 }
@@ -144,7 +147,9 @@ impl Discovery {
         add(&mut system_resolvers().into_iter());
         // Global before the country list: it is a handful of probes, so a stale country list
         // can't delay the fallback by minutes.
-        add(&mut lines(bundled_resolvers("global")).map(String::from));
+        if !self.no_global {
+            add(&mut lines(bundled_resolvers("global")).map(String::from));
+        }
         if !country.is_empty() {
             let mut c: Vec<String> = lines(bundled_resolvers(&country))
                 .map(String::from)
@@ -217,6 +222,27 @@ fn sample_ranges(specs: &[&str], n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_global_leaves_out_the_global_list() {
+        let global: Vec<String> = lines(bundled_resolvers("global"))
+            .filter_map(parse_resolver)
+            .map(|a| a.to_string())
+            .collect();
+        let on = Discovery {
+            country: "ir".into(),
+            ..Discovery::default()
+        }
+        .candidates();
+        let off = Discovery {
+            country: "ir".into(),
+            no_global: true,
+            ..Discovery::default()
+        }
+        .candidates();
+        assert!(global.iter().any(|g| on.contains(g)));
+        assert!(!global.iter().any(|g| off.contains(g)));
+    }
 
     #[test]
     fn candidates_in_order_without_duplicates() {
