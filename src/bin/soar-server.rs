@@ -17,7 +17,7 @@ use tokio::net::UdpSocket;
 const USAGE: &str = "usage:
   soar-server keygen
   soar-server pubkey KEY_FILE
-  soar-server -zone ZONE -key-file KEY_FILE [-listen :53] [-allow-ports 80,443|any] [-allow-private] [-v]";
+  soar-server -zone ZONE -key-file KEY_FILE [-listen :53] [-allow-ports 80,443|any] [-allow-private] [-max-sessions 8192] [-v]";
 
 fn fatal(msg: impl std::fmt::Display) -> ! {
     eprintln!("soar-server: {msg}");
@@ -40,6 +40,7 @@ struct Args {
     listen: String,
     allow_ports: String,
     allow_private: bool,
+    max_sessions: usize,
     verbose: bool,
 }
 
@@ -51,6 +52,7 @@ fn parse_args(args: &[String]) -> Args {
         listen: ":53".into(),
         allow_ports: "80,443".into(),
         allow_private: false,
+        max_sessions: 8192,
         verbose: false,
     };
     let mut it = args.iter();
@@ -75,6 +77,13 @@ fn parse_args(args: &[String]) -> Args {
             "listen" => a.listen = value(),
             "allow-ports" => a.allow_ports = value(),
             "allow-private" => a.allow_private = inline.as_deref().is_none_or(|v| v == "true"),
+            "max-sessions" => {
+                a.max_sessions = value()
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=1 << 15).contains(n))
+                    .unwrap_or_else(|| fatal("-max-sessions must be 1 to 32768"))
+            }
             "v" => a.verbose = inline.as_deref().is_none_or(|v| v == "true"),
             "h" | "help" => {
                 println!("{USAGE}");
@@ -169,7 +178,8 @@ async fn main() {
             .unwrap_or_default()
     );
     let _ = a.verbose; // accepted for compatibility with the Go server; there's no debug log yet
-    let cfg = ServerConfig::new(&a.zone, key);
+    let mut cfg = ServerConfig::new(&a.zone, key);
+    cfg.max_sessions = a.max_sessions;
     tokio::select! {
         r = serve(socket, cfg, dial) => if let Err(e) = r { fatal(e) },
         _ = tokio::signal::ctrl_c() => {}

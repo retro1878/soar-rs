@@ -107,6 +107,8 @@ struct HeldQuery {
 struct SrvSession {
     s: Session,
     serial: u64,
+    /// Keys its cached hello reply.
+    hello_key: [u8; PUB_LEN],
     created: Instant,
     /// A valid data packet arrived: the hello wasn't just noise.
     used: bool,
@@ -159,6 +161,8 @@ pub struct ServerCore {
     sessions: HashMap<u16, SrvSession>,
     serials: HashMap<u64, u16>,
     next_serial: u64,
+    /// (sid, serial) in creation order, for eviction; may hold used or ended sessions.
+    unused: VecDeque<(u16, u64)>,
     hellos: HashMap<[u8; PUB_LEN], HelloEntry>,
     slots: Arc<StreamSlots>,
     sign_tokens: Bucket,
@@ -193,6 +197,7 @@ impl ServerCore {
             sessions: HashMap::new(),
             serials: HashMap::new(),
             next_serial: 1,
+            unused: VecDeque::new(),
             hellos: HashMap::new(),
             rrl: HashMap::new(),
             rrl_overflow: None,
@@ -365,6 +370,7 @@ impl ServerCore {
             SrvSession {
                 s,
                 serial,
+                hello_key: key,
                 created: now,
                 used: false,
                 held: VecDeque::new(),
@@ -373,6 +379,7 @@ impl ServerCore {
             },
         );
         self.serials.insert(serial, sid);
+        self.unused.push_back((sid, serial));
         self.hellos.insert(
             key,
             HelloEntry {
@@ -387,18 +394,23 @@ impl ServerCore {
     /// Drops the oldest session that never sent a valid data packet, so a flood of hellos can't
     /// lock real clients out.
     fn evict_unused(&mut self) -> bool {
-        let victim = self
-            .sessions
-            .iter()
-            .filter(|(_, ss)| !ss.used)
-            .min_by_key(|(_, ss)| ss.created)
-            .map(|(&sid, _)| sid);
-        match victim {
-            Some(sid) => {
-                self.remove_session(sid);
-                true
+        self.trim_unused();
+        let Some(&(sid, _)) = self.unused.front() else {
+            return false;
+        };
+        self.remove_session(sid);
+        true
+    }
+
+    /// Drops used and ended sessions from the front of `unused`. The sweep calls it too: an unused
+    /// session ends after 15 s, so the list only holds the sessions created since about then.
+    fn trim_unused(&mut self) {
+        while let Some(&(sid, serial)) = self.unused.front() {
+            let live = self.sessions.get(&sid);
+            if live.is_some_and(|ss| ss.serial == serial && !ss.used) {
+                break;
             }
-            None => false,
+            self.unused.pop_front();
         }
     }
 
@@ -414,7 +426,10 @@ impl ServerCore {
         if let Some(mut ss) = self.sessions.remove(&sid) {
             ss.s.close("soar: closed");
             self.serials.remove(&ss.serial);
-            self.hellos.retain(|_, h| h.sid != sid);
+            // The entry may have expired and the key been used again for a newer session.
+            if self.hellos.get(&ss.hello_key).is_some_and(|h| h.sid == sid) {
+                self.hellos.remove(&ss.hello_key);
+            }
             self.pump(&mut ss);
         }
     }
@@ -610,6 +625,7 @@ impl ServerCore {
         self.hellos.retain(|_, h| {
             now.saturating_duration_since(h.at) <= hello_ttl && sessions.contains_key(&h.sid)
         });
+        self.trim_unused();
         self.rrl
             .retain(|_, b| now.saturating_duration_since(b.last) <= Duration::from_secs(30));
         let (loss, idle_after) = (self.cfg.loss_timeout, self.cfg.idle_timeout);
@@ -882,6 +898,34 @@ mod tests {
             "{} entries",
             core.held_deadlines.len()
         );
+    }
+
+    #[test]
+    fn a_full_table_evicts_the_oldest_unused_session() {
+        let now = Instant::now();
+        let mut cfg = ServerConfig::new(ZONE, SigningKey::from_bytes(&[7; 32]));
+        cfg.max_sessions = 2;
+        let mut core = ServerCore::new(cfg, now).unwrap();
+        let z = Zone::parse(ZONE).unwrap();
+        let hello = |core: &mut ServerCore, n: u8| {
+            let mut h = vec![0, 0];
+            h.extend_from_slice(PublicKey::from(&StaticSecret::from([n; 32])).as_bytes());
+            exchange(core, &query(&z, u16::from(n), &h), now)[0]
+                .payload
+                .clone()
+        };
+        let first = hello(&mut core, 1);
+        let second = hello(&mut core, 2);
+        // The first session is in use, so the second makes room.
+        core.sessions
+            .values_mut()
+            .find(|s| s.serial == 1)
+            .unwrap()
+            .used = true;
+        hello(&mut core, 3);
+        assert_eq!(core.session_count(), 2);
+        assert_eq!(hello(&mut core, 1), first);
+        assert_ne!(hello(&mut core, 2), second, "its cached reply went with it");
     }
 
     #[test]
